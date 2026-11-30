@@ -176,6 +176,10 @@ export class ClientConnection extends Dispatcher {
 }
 
 interface Message { event: string, channel?: string, data?: any, user_id?: string }
+interface WireSubscription {
+	channel: BunPulseChannel
+	drain?: { ping: number, promise: Promise<void>, resolve: () => void, timer: ReturnType<typeof setTimeout> }
+}
 function decode(data: any): any {
 	if (typeof data !== 'string')
 		return data
@@ -198,6 +202,9 @@ export default class BunPulseClient extends Dispatcher {
 	private pongTimer?: ReturnType<typeof setTimeout>
 	private connectionTimer?: ReturnType<typeof setTimeout>
 	private activityTimeout = 120000
+	private wireSubscriptions = new Map<string, WireSubscription>()
+	private sentPings = 0
+	private receivedPongs = 0
 
 	constructor(public key: string, public options: ClientOptions) {
 		super()
@@ -297,7 +304,22 @@ export default class BunPulseClient extends Dispatcher {
 			return
 		delete this.channels.channels[name]
 		channel.reset()
-		this.send({ event: 'pusher:unsubscribe', data: { channel: name } })
+		this.drainSubscription(name)
+	}
+
+	private drainSubscription(name: string): void {
+		const wire = this.wireSubscriptions.get(name)
+		if (!wire || wire.drain)
+			return
+		// The protocol has no subscription request IDs. A pong after unsubscribe
+		// drains earlier replies and events before this name can be reused.
+		let resolve!: () => void
+		const promise = new Promise<void>((done) => {
+			resolve = done
+		})
+		wire.drain = { ping: this.sentPings + 1, promise, resolve, timer: setTimeout(() => this.dropSocket(), this.options.pongTimeout ?? 30000) }
+		if (!this.send({ event: 'pusher:unsubscribe', data: { channel: name } }) || !this.send({ event: 'pusher:ping', data: {} }))
+			this.dropSocket()
 	}
 
 	channel(name: string): BunPulseChannel | undefined { return this.channels.channels[name] }
@@ -306,11 +328,18 @@ export default class BunPulseClient extends Dispatcher {
 	send(message: Message): boolean {
 		if (!this.socket || this.socket.readyState !== 1 || this.connection.state !== 'connected')
 			return false
+		const ping = message.event === 'pusher:ping'
+		if (ping)
+			this.sentPings++
 		try {
 			this.socket.send(JSON.stringify(message))
 			return true
 		}
-		catch { return false }
+		catch {
+			if (ping)
+				this.sentPings--
+			return false
+		}
 	}
 
 	private stop(state: 'disconnected' | 'failed'): void {
@@ -329,6 +358,14 @@ export default class BunPulseClient extends Dispatcher {
 		clearTimeout(this.activityTimer)
 		clearTimeout(this.pongTimer)
 		clearTimeout(this.connectionTimer)
+		for (const wire of this.wireSubscriptions.values()) {
+			if (wire.drain) {
+				clearTimeout(wire.drain.timer)
+				wire.drain.resolve()
+			}
+		}
+		this.wireSubscriptions.clear()
+		this.sentPings = this.receivedPongs = 0
 		for (const channel of this.allChannels())
 			channel.reset()
 	}
@@ -392,19 +429,36 @@ export default class BunPulseClient extends Dispatcher {
 			this.send({ event: 'pusher:pong', data: {} })
 			return
 		}
-		if (message.event === 'pusher:pong')
+		if (message.event === 'pusher:pong') {
+			if (this.receivedPongs < this.sentPings)
+				this.receivedPongs++
+			for (const [name, wire] of this.wireSubscriptions) {
+				if (wire.drain && wire.drain.ping <= this.receivedPongs) {
+					this.wireSubscriptions.delete(name)
+					clearTimeout(wire.drain.timer)
+					wire.drain.resolve()
+				}
+			}
 			return
-		const channel = message.channel ? this.channel(message.channel) : undefined
+		}
+		const wire = message.channel ? this.wireSubscriptions.get(message.channel) : undefined
+		const channel = wire && !wire.drain && this.channel(wire.channel.name) === wire.channel ? wire.channel : undefined
+		if (message.channel && !channel)
+			return
 		if (message.event === 'pusher:error') {
 			this.connection.emit('error', { type: 'PusherError', data })
-			if (channel?.subscriptionPending) {
+			if (this.generation !== generation)
+				return
+			// Error callbacks may unsubscribe, replace or retry the channel.
+			if (channel && this.wireSubscriptions.get(channel.name) === wire && !wire.drain && this.channel(channel.name) === channel && channel.subscriptionPending) {
+				this.drainSubscription(channel.name)
 				channel.subscriptionPending = false
 				channel.emit('pusher:subscription_error', data)
 			}
-			else if (channel) {
+			else if (channel?.subscribed && this.channel(channel.name) === channel) {
 				channel.emit('pusher:error', data)
 			}
-			if (data?.code >= 4000 && data.code < 4100)
+			if (this.generation === generation && data?.code >= 4000 && data.code < 4100)
 				this.stop('failed')
 			return
 		}
@@ -431,6 +485,8 @@ export default class BunPulseClient extends Dispatcher {
 			return
 		}
 		if (!message.event.startsWith('pusher_internal:')) {
+			if (message.channel && !channel?.subscribed)
+				return
 			if (channel?.subscribed)
 				channel.emit(message.event, data, message.user_id ? { user_id: message.user_id } : undefined)
 			this.emit(message.event, data)
@@ -438,7 +494,7 @@ export default class BunPulseClient extends Dispatcher {
 	}
 
 	private async subscribeChannel(channel: BunPulseChannel): Promise<void> {
-		if (channel.subscribed || channel.subscriptionPending)
+		if (this.connection.state !== 'connected' || this.channel(channel.name) !== channel || channel.subscribed || channel.subscriptionPending)
 			return
 		channel.subscriptionPending = true
 		const request = ++channel.request
@@ -456,8 +512,18 @@ export default class BunPulseClient extends Dispatcher {
 					throw new Error('Presence authorization requires channel_data.user_id')
 				channel.members.myID = String(user.user_id)
 			}
-			if (!this.send({ event: 'pusher:subscribe', data: { ...auth, channel: channel.name } }))
+			const previous = this.wireSubscriptions.get(channel.name)
+			if (previous?.drain)
+				await previous.drain.promise
+			if (!current())
+				return
+			const wire = { channel }
+			this.wireSubscriptions.set(channel.name, wire)
+			if (!this.send({ event: 'pusher:subscribe', data: { ...auth, channel: channel.name } })) {
+				if (this.wireSubscriptions.get(channel.name) === wire)
+					this.wireSubscriptions.delete(channel.name)
 				throw new Error('Unable to send subscription')
+			}
 		}
 		catch (error) {
 			if (!current())

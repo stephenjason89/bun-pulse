@@ -1,10 +1,10 @@
 # BunPulse
 
-**BunPulse** is a lightweight, high-performance WebSocket server built on Bun, fully compatible with the Pusher protocol. It serves as a drop-in replacement for applications using Pusher, allowing you to point your existing apps to **BunPulse** without the need for Pusher servers or fees. With **BunPulse**, real-time communication remains seamless, and the setup process remains minimal.
+**BunPulse** is a lightweight, high-performance WebSocket server built on Bun, that supports Pusher-compatible WebSocket channels and HTTP event publishing. It works with official Pusher SDKs for public, private and presence channels.
 
 ## Features
 
-- 🟢 **Pusher Protocol Compatibility**: Drop-in replacement for Pusher. Point your apps to BunPulse, and everything will continue working as before, including support for presence channels to track online users and their statuses.
+- 🟢 **Pusher Protocol Compatibility**: Connect official Pusher SDKs for public, private and presence subscriptions, single or batch publishing, and opt-in [client events](docs/client-events.md).
 - ⚡  **Built on Bun**: Leverages Bun's high performance for WebSocket connections.
 - 🔄 **Real-time Communication**: Seamless real-time messaging and notifications.
 - 🔒 **Secure Connections**: HMAC-based authentication for secure WebSocket connections.
@@ -53,6 +53,13 @@ Setting up **BunPulse** is quick and easy. Here's how you can start your own Web
 
 ### Basic Example
 
+Set `PUSHER_APP_KEY` and `PUSHER_APP_SECRET` in the server environment or in a local `.env` file. The browser uses the public key. Keep the secret on your server.
+
+```dotenv
+PUSHER_APP_KEY=your-public-app-key
+PUSHER_APP_SECRET=your-app-secret
+```
+
 ```typescript
 import { startBunPulse } from 'bun-pulse'
 
@@ -60,7 +67,7 @@ import { startBunPulse } from 'bun-pulse'
 const server = startBunPulse({ port: 7000 })
 ```
 
-then `bun run your-file.ts` to start the server.
+Run `bun run your-file.ts` to start the server.
 
 ### Handling Events and Forwarding Messages
 
@@ -95,6 +102,8 @@ Alternatively, other methods to configure BunPulse can be found in the [Pusher d
 
 ### Frontend: Using Pusher.js
 
+BunPulse also provides a [browser SDK](docs/client-sdk.md) for common channel APIs.
+
 On the frontend, you can use the `pusher-js` package, which works seamlessly with **BunPulse**, or you can use Laravel Echo if you prefer.
 
 #### Example with Pusher.js
@@ -124,9 +133,10 @@ You can customize **BunPulse** by passing configuration options when starting th
 - `port`: Specifies the port on which the WebSocket server listens (default: `6001`).
 - `webhookUrl`: An optional URL that receives Pusher-compatible channel and presence webhooks.
 - `requireHttpAuth`: Require signed Pusher HTTP publishing requests (default: `false`).
+- `clientEvents`: Enable authorized [client events](docs/client-events.md) (default: `false`).
 - `heartbeat.interval`: The interval in milliseconds for checking connection activity (default: `25000`).
-- `heartbeat.timeout`: The inactivity timeout in milliseconds (default: `60000`).
-- `heartbeat.sendPing`: Whether to send server heartbeat pings (default: `false`).
+- `heartbeat.timeout`: How long to wait for a protocol ping or pong, in milliseconds (default: `60000`).
+- `heartbeat.sendPing`: Whether to send periodic server heartbeat pings (default: `false`). In default mode, the server sends one probe after a timeout without a ping or pong, then allows another timeout for a reply. Both deadlines are checked at `heartbeat.interval`, so a peer that never replies can remain open for roughly 150 seconds with the defaults.
 
 ### Example with Custom Config:
 
@@ -160,7 +170,7 @@ Each request uses the Pusher webhook format:
 }
 ```
 
-BunPulse signs the exact JSON request body with `PUSHER_APP_SECRET`. The request includes `X-Pusher-Key` and `X-Pusher-Signature` headers. Failed requests are retried with exponential backoff for up to five minutes.
+BunPulse signs the exact JSON request body with `PUSHER_APP_SECRET`. The request includes `X-Pusher-Key` and `X-Pusher-Signature` headers. Failed requests are retried with exponential backoff within a five-minute delivery window, including request time. Delivery can repeat or arrive out of order. Retries preserve the signed body and its original `time_ms`. Receivers should handle duplicate requests and use `time_ms` to identify stale transitions when timestamps differ. Events with equal timestamps have no guaranteed relative order.
 
 ## Authentication
 
@@ -172,93 +182,37 @@ HTTP publishing accepts unsigned requests by default for existing installations.
 startBunPulse({ requireHttpAuth: true })
 ```
 
-This requires `PUSHER_APP_ID`, `PUSHER_APP_KEY`, and `PUSHER_APP_SECRET` at startup. Publishing then accepts only `POST /apps/{PUSHER_APP_ID}/events` with Pusher's signed query parameters. BunPulse verifies the app key, version `1.0`, a timestamp within ten minutes, the exact request body's MD5, and the HMAC signature. Invalid authentication returns `401`; other publishing routes return `404`. Official Pusher server SDKs sign requests automatically. Custom unsigned publishers must add signing or migrate to a server SDK before enabling this option. Restart the server after changing its HTTP credentials.
+This requires `PUSHER_APP_ID`, `PUSHER_APP_KEY`, and `PUSHER_APP_SECRET` at startup. Publishing accepts `POST /apps/{PUSHER_APP_ID}/events` for single events and `POST /apps/{PUSHER_APP_ID}/batch_events` for batches. Both routes require Pusher's signed query parameters. BunPulse verifies the app key, version `1.0`, a timestamp within ten minutes, the exact request body's MD5, and the HMAC signature. Invalid authentication returns `401`; other publishing routes return `404`. Official Pusher server SDKs sign requests automatically. Custom unsigned publishers must add signing or migrate to a server SDK before enabling this option. Restart the server after changing its HTTP credentials.
 
-**BunPulse** uses HMAC SHA256 authentication to ensure secure WebSocket connections. When clients subscribe to a channel, they must provide a valid `auth` token, which is verified by the server to authenticate the connection.
+### Private and presence authorization
 
-### How Authentication Works
+Public subscriptions use the application key in the WebSocket URL. For private and presence channels, your authorization endpoint first checks the logged-in user's access and then signs the subscription with the application secret. Return that authorization response to the client.
 
-1. **Token Generation**:
-    - On the client side, an `auth` token is generated by your backend using HMAC SHA256.
-    - The token is created using the `socketId` (provided when the WebSocket connection is established) and the channel name that the client wants to subscribe to.
-    - Your backend signs this data with the `PUSHER_APP_SECRET` and sends it back to the client.
-
-2. **Token Verification**:
-    - When a client attempts to subscribe to a channel, the `auth` token is sent to **BunPulse**.
-    - **BunPulse** verifies the token by recalculating the HMAC using the `socketId` and channel, and comparing it with the token received from the client.
-    - This ensures that only authorized clients can subscribe to the channel.
-
-### Setting up Pusher Authentication
-
-To set up **BunPulse** with Pusher-style authentication, configure the following environment variables:
-
-- `PUSHER_APP_KEY`: Your Pusher app key (used for client authentication).
-- `PUSHER_APP_SECRET`: Your Pusher app secret (used for HMAC SHA256 signing).
-
-Both variables are required. BunPulse rejects startup when either is missing.
-
-Add these variables to your `.env` file or set them in your environment. Here's an example of the `.env` configuration:
-
-```bash
-PUSHER_APP_KEY=your-app-key
-PUSHER_APP_SECRET=your-app-secret
-```
-
-### Example Backend Code for Generating the `auth` Token
-
-In **BunPulse**, HMAC SHA256 is used to securely generate an `auth` token for client authentication. This ensures that only authorized clients can subscribe to WebSocket channels. Below is an example of how you can generate the `auth` token in your backend using Bun's `CryptoHasher`.
-
-> **Minimum requirement**: You need at least [Bun v1.1.30](https://bun.sh/blog/bun-v1.1.30#hmac-in-bun-cryptohasher) to use this feature.
+The official `pusher` server SDK builds the response for you. Install it on the authorization backend and set `PUSHER_APP_ID` alongside the key and secret. After checking access, pass the requested socket ID and channel name:
 
 ```typescript
-import { CryptoHasher } from 'bun'
+import PusherServer from 'pusher'
 
-export function generateHmacSHA256HexDigest(socketIdChannel: string, secret: string): string {
-	// Initialize a new HMAC hasher with SHA256 algorithm and the provided secret
-	const hmac = new CryptoHasher('sha256', secret)
+const pusher = new PusherServer({
+	appId: process.env.PUSHER_APP_ID!,
+	key: process.env.PUSHER_APP_KEY!,
+	secret: process.env.PUSHER_APP_SECRET!,
+	host: '127.0.0.1',
+	port: '7000',
+	useTLS: false,
+})
 
-	// Update the hasher with the socket ID and channel combined in the format: `${socketId}:${channel}`
-	hmac.update(socketIdChannel)
+// Private channel
+const privateAuth = pusher.authorizeChannel(socketId, 'private-orders')
 
-	// Generate and return the HMAC digest as a hexadecimal string
-	return hmac.digest('hex')
-}
-
-// Example usage:
-const socketId = 'socket-id'
-const channel = 'my-channel'
-const authToken = generateHmacSHA256HexDigest(`${socketId}:${channel}`, process.env.PUSHER_APP_SECRET)
+// Presence channel. Use the authenticated user's ID and shareable profile data.
+const presenceAuth = pusher.authorizeChannel(socketId, 'presence-team', {
+	user_id: String(user.id),
+	user_info: { name: user.name },
+})
 ```
 
-### Explanation:
-
-- **HMAC Generation**: This function uses Bun's `CryptoHasher` to generate an HMAC SHA256 digest from the combination of `socketId` and `channel`, signed with your `PUSHER_APP_SECRET`. The result is a hexadecimal-encoded `auth` token.
-
-- **Example Usage**: In the example, we generate an `auth` token for the socket ID `'socket-id'` and the channel `'my-channel'` using the secret stored in the environment variable `PUSHER_APP_SECRET`.
-
-By generating the `auth` token in this manner, you ensure secure communication between your backend and WebSocket clients.
-
-### How BunPulse Verifies the Token
-
-When the client subscribes to a channel, **BunPulse** uses the following logic to verify the `auth` token:
-
-```typescript
-function isAuthorized(socketId: string, data: WebSocketData): boolean {
-	const expectedToken = generateHmacSHA256HexDigest(
-		`${socketId}:${data.channel}`,
-		String(import.meta.env.PUSHER_APP_SECRET)
-	)
-	return data.auth === `${import.meta.env.PUSHER_APP_KEY}:${expectedToken}`
-}
-```
-
-In this verification:
-- The server calculates the expected token using the `socketId` and channel provided by the client, along with the `PUSHER_APP_SECRET`.
-- The token sent by the client (`data.auth`) must match the calculated token for the subscription to be authorized.
-
-### Conclusion
-
-With this setup, **BunPulse** ensures that only authorized clients can subscribe to channels, providing secure and reliable WebSocket communication.
+Private authorization returns `auth` in the form `<app-key>:<HMAC-SHA256 digest>`, signing `<socket-id>:<channel>`. Presence authorization also returns `channel_data` as a JSON string and signs `<socket-id>:<channel>:<channel-data>` using that exact string. The [browser SDK guide](docs/client-sdk.md#authorization) shows how to connect an authorization endpoint.
 
 ## API Reference
 
@@ -305,26 +259,18 @@ We welcome contributions to **BunPulse**! If you're interested in improving the 
         - Capture relevant data such as payload sizes for messages, response durations, and specific event details.
         - Consider adding logging for connection metrics, such as the number of active connections and their respective channels.
 
-2. **Client-Side Events (`client-*`)**:
-   - **Goal**: Enable clients to broadcast custom events (`client-*` prefixed) to other clients in the same private channel, while excluding the sender from receiving the event.
-   - **What’s Needed**:
-      - Implement handling of `client-*` events.
-      - Ensure that the event is only broadcast to other clients, not the sender, and only works for private channels.
-
-3. **Encrypted Channels**:
+2. **Encrypted Channels**:
    - **Goal**: Add support for end-to-end encryption for `private-encrypted-` prefixed channels using AES-GCM.
    - **What’s Needed**:
       - Implement message encryption/decryption.
       - Manage key sharing securely between the server and clients.
 
-4. **Enhanced Error Handling**:
+3. **Enhanced Error Handling**:
    - **Goal**: Improve the error reporting and handling for various edge cases, including invalid subscriptions, connection errors, and message handling failures.
    - **What’s Needed**:
       - Define and return more detailed error messages (`pusher:error` events).
       - Add more robust error handling mechanisms for connection issues and HTTP failures.
 
-5. **Client Event Webhooks**:
-    - **Goal**: Send `client_event` webhooks after client-side events are supported.
 ---
 
 ### How to Contribute:

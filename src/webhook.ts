@@ -39,15 +39,21 @@ export async function deliverWebhook(url: string, event: WebhookEvent, appKey: s
 		retryWindowMs = DEFAULT_RETRY_WINDOW_MS,
 		requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 	} = options
-	const payload = JSON.stringify({ time_ms: now(), events: [event] })
-	const signature = generateHmacSHA256HexDigest(payload, secret)
 	const deliveryStartedAt = now()
-	let attempt = 1
+	const deadline = deliveryStartedAt + retryWindowMs
+	const payload = JSON.stringify({ time_ms: deliveryStartedAt, events: [event] })
+	const signature = generateHmacSHA256HexDigest(payload, secret)
+	let attempt = 0
 	let retryDelay = retryDelayMs
 	let status: number | undefined
 
 	while (true) {
 		const attemptStartedAt = now()
+		const remainingTime = deadline - attemptStartedAt
+		if (remainingTime <= 0)
+			break
+
+		attempt += 1
 		status = undefined
 
 		try {
@@ -59,7 +65,7 @@ export async function deliverWebhook(url: string, event: WebhookEvent, appKey: s
 					'X-Pusher-Signature': signature,
 				},
 				body: payload,
-				signal: AbortSignal.timeout(requestTimeoutMs),
+				signal: AbortSignal.timeout(Math.ceil(Math.min(requestTimeoutMs, remainingTime))),
 			})
 			status = response.status
 
@@ -84,12 +90,11 @@ export async function deliverWebhook(url: string, event: WebhookEvent, appKey: s
 			})
 		}
 
-		if (now() - deliveryStartedAt + retryDelay > retryWindowMs)
+		if (now() + retryDelay >= deadline)
 			break
 
 		await sleep(retryDelay)
 		retryDelay *= 2
-		attempt += 1
 	}
 
 	logDelivery('failed', event, attempt, now() - deliveryStartedAt, status)

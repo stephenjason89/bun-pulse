@@ -15,9 +15,19 @@ import {
 } from './utils'
 import { noOpWebhookDispatcher } from './webhook'
 
-const channels: Channels = Object.create(null)
+const serverChannels = new WeakMap<Server, Channels>()
 const sockets = new WeakMap<Server, Map<string, ServerWebSocket<WebSocketData>>>()
 const clientEventTimes = new WeakMap<ServerWebSocket<WebSocketData>, number[]>()
+const heartbeatTimers = new WeakMap<ServerWebSocket<WebSocketData>, ReturnType<typeof setInterval>>()
+
+function getChannels(server: Server): Channels {
+	let channels = serverChannels.get(server)
+	if (!channels) {
+		channels = Object.create(null) as Channels
+		serverChannels.set(server, channels)
+	}
+	return channels
+}
 
 // Initializes a WebSocket connection with heartbeat settings
 export function initializeWebSocketConnection(ws: ServerWebSocket<WebSocketData>, heartbeat: { interval: number, timeout: number, sendPing: boolean }, server?: Server) {
@@ -36,22 +46,36 @@ export function initializeWebSocketConnection(ws: ServerWebSocket<WebSocketData>
 	ws.send(JSON.stringify(connectionData))
 	consola.success(`Connection Established - Socket ID: ${ws.data.socketId}`)
 	ws.data.lastPingPong = Date.now()
+	let probeSentAt: number | undefined
 
 	const heartbeatInterval = setInterval(() => {
 		if (ws.readyState === WebSocketReadyState.OPEN) {
-			if (Date.now() - (ws.data.lastPingPong ?? 0) > heartbeat.timeout) {
+			const now = Date.now()
+			const lastPingPong = ws.data.lastPingPong ?? 0
+			if (probeSentAt !== undefined && lastPingPong >= probeSentAt)
+				probeSentAt = undefined
+			const timedOut = heartbeat.sendPing
+				? now - lastPingPong > heartbeat.timeout
+				: probeSentAt !== undefined && now - probeSentAt > heartbeat.timeout
+			if (timedOut) {
 				consola.warn(`Heartbeat Timeout - Socket ID: ${ws.data.socketId}, Closing connection`)
 				ws.close()
 				clearInterval(heartbeatInterval)
+				heartbeatTimers.delete(ws)
 			}
-			else if (heartbeat.sendPing) {
+			else if (heartbeat.sendPing || (probeSentAt === undefined && now - lastPingPong > heartbeat.timeout)) {
+				// Default mode only probes after protocol activity goes quiet. Outbound
+				// application traffic can otherwise keep SDKs from initiating a ping.
+				probeSentAt ??= now
 				ws.send(JSON.stringify({ event: 'pusher:ping' }))
 			}
 		}
 		else {
 			clearInterval(heartbeatInterval)
+			heartbeatTimers.delete(ws)
 		}
 	}, heartbeat.interval)
+	heartbeatTimers.set(ws, heartbeatInterval)
 }
 
 // Handles WebSocket upgrade requests
@@ -184,35 +208,49 @@ export async function handleEventPublishing(req: Request, server: Server) {
 		const parsedBody: unknown = await req.json().catch(() => undefined)
 		if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody))
 			return new Response('Bad Request', { status: 400 })
-		const body = parsedBody as { name?: unknown, channel?: unknown, channels?: unknown, data?: unknown, socket_id?: unknown }
-		const eventChannels = body.channels ?? (body.channel ? [body.channel] : [])
-		if (typeof body.name !== 'string' || !body.name || (typeof body.data !== 'string' && (typeof body.data !== 'object' || body.data === null)) || !Array.isArray(eventChannels) || !eventChannels.length || eventChannels.some(channel => typeof channel !== 'string' || !channel))
+		const isBatch = req.url && /^\/apps\/[^/]+\/batch_events$/.test(new URL(req.url).pathname)
+		const events = isBatch ? (parsedBody as { batch?: unknown }).batch : [parsedBody]
+		if (!Array.isArray(events) || !events.length)
 			return new Response('Bad Request', { status: 400 })
 
-		if (body.socket_id !== undefined && typeof body.socket_id !== 'string')
-			return new Response('Bad Request', { status: 400 })
-		const excludedSocket = typeof body.socket_id === 'string' ? sockets.get(server)?.get(body.socket_id) : undefined
+		// Validate the complete batch before the first delivery.
+		const publications: { name: string, channels: string[], data: string | PublishedEventData, socket_id?: string }[] = []
+		for (const event of events) {
+			if (!event || typeof event !== 'object' || Array.isArray(event))
+				return new Response('Bad Request', { status: 400 })
+			const body = event as { name?: unknown, channel?: unknown, channels?: unknown, data?: unknown, socket_id?: unknown }
+			const eventChannels = body.channels ?? (body.channel ? [body.channel] : [])
+			if (typeof body.name !== 'string' || !body.name || (typeof body.data !== 'string' && (typeof body.data !== 'object' || body.data === null)) || !Array.isArray(eventChannels) || !eventChannels.length || eventChannels.some(channel => typeof channel !== 'string' || !channel))
+				return new Response('Bad Request', { status: 400 })
+			if (body.socket_id !== undefined && typeof body.socket_id !== 'string')
+				return new Response('Bad Request', { status: 400 })
+			publications.push({ name: body.name, channels: eventChannels, data: body.data, socket_id: body.socket_id as string | undefined })
+		}
+		const channels = getChannels(server)
+		for (const body of publications) {
+			const excludedSocket = body.socket_id === undefined ? undefined : sockets.get(server)?.get(body.socket_id)
 
-		for (const channel of eventChannels) {
-			const eventData = { event: body.name, channel, data: body.data }
-			const startTime = Date.now()
-			if (excludedSocket)
-				excludedSocket.publish(channel, JSON.stringify(eventData))
-			else
-				server.publish(channel, JSON.stringify(eventData))
+			for (const channel of body.channels) {
+				const eventData = { event: body.name, channel, data: body.data }
+				const startTime = Date.now()
+				if (excludedSocket)
+					excludedSocket.publish(channel, JSON.stringify(eventData))
+				else
+					server.publish(channel, JSON.stringify(eventData))
 
-			axiom.log('pusher_channel:broadcast', {
-				app: { id: import.meta.env.PUSHER_APP_ID },
-				channel: { name: channel, type: getChannelType(channel) },
-				broadcast: {
-					event: body.name,
-					sockedId: typeof body.data === 'string' ? undefined : (body.data as PublishedEventData).socketId,
-					duration: Date.now() - startTime,
-					connections: getChannelConnections(channel, channels),
-				},
-			})
+				axiom.log('pusher_channel:broadcast', {
+					app: { id: import.meta.env.PUSHER_APP_ID },
+					channel: { name: channel, type: getChannelType(channel) },
+					broadcast: {
+						event: body.name,
+						sockedId: typeof body.data === 'string' ? undefined : body.data.socketId,
+						duration: Date.now() - startTime,
+						connections: getChannelConnections(channel, channels),
+					},
+				})
 
-			consola.success(`Event Published - Channel: ${channel}, Event: ${body.name}`)
+				consola.success(`Event Published - Channel: ${channel}, Event: ${body.name}`)
+			}
 		}
 		return new Response('{}', { headers: { 'Content-Type': 'application/json' } })
 	}
@@ -224,6 +262,7 @@ export async function handleEventPublishing(req: Request, server: Server) {
 
 // Subscribes the WebSocket to a channel
 function subscribeToChannel(ws: ServerWebSocket<WebSocketData>, subscriptionData: SubscriptionData, server: Server, webhookDispatcher: WebhookDispatcher) {
+	const channels = getChannels(server)
 	const isRestrictedChannel = /^(?:private-|presence-)/.test(subscriptionData.channel)
 	const isPresenceChannel = getChannelType(subscriptionData.channel) === 'presence'
 	const channelData: Extract<SubscriptionData['channel_data'], object> = typeof subscriptionData.channel_data === 'string'
@@ -308,7 +347,7 @@ function subscribeToChannel(ws: ServerWebSocket<WebSocketData>, subscriptionData
 	}
 
 	// Send the initial list of users to the new member
-	const members = isPresenceChannel ? Object.entries(channels[channel]).map(([user_id, { user_info }]) => ({ user_id, user_info })) : undefined
+	const members = isPresenceChannel ? Object.entries(channels[channel]) : undefined
 
 	ws.send(JSON.stringify({
 		event: 'pusher_internal:subscription_succeeded',
@@ -316,8 +355,8 @@ function subscribeToChannel(ws: ServerWebSocket<WebSocketData>, subscriptionData
 		...(isPresenceChannel && { data: JSON.stringify({
 			presence: {
 				count: members.length,
-				ids: members.map(m => m.user_id),
-				hash: members.reduce((acc, m) => ({ ...acc, [m.user_id]: m.user_info }), {}),
+				ids: members.map(([id]) => id),
+				hash: Object.fromEntries(members.map(([id, member]) => [id, member.user_info])),
 			},
 		}) }),
 	}))
@@ -349,6 +388,7 @@ function subscribeToChannel(ws: ServerWebSocket<WebSocketData>, subscriptionData
 export function unsubscribeFromChannel(ws: ServerWebSocket<WebSocketData>, channel: string, server: Server, webhookDispatcher: WebhookDispatcher = noOpWebhookDispatcher) {
 	if (!channel)
 		return
+	const channels = getChannels(server)
 	ws.unsubscribe(channel)
 	ws.data.subscribedChannels = ws.data.subscribedChannels.filter(subscribedChannel => subscribedChannel !== channel)
 	if (ws.data.subscriptions)
@@ -398,6 +438,8 @@ export function unsubscribeFromChannel(ws: ServerWebSocket<WebSocketData>, chann
 }
 
 export function unsubscribeFromAllChannels(ws: ServerWebSocket<WebSocketData>, server: Server, webhookDispatcher: WebhookDispatcher = noOpWebhookDispatcher) {
+	clearInterval(heartbeatTimers.get(ws))
+	heartbeatTimers.delete(ws)
 	const connections = sockets.get(server)
 	if (connections?.get(ws.data.socketId) === ws)
 		connections.delete(ws.data.socketId)

@@ -11,7 +11,7 @@ interface HttpAuthCredentials {
 
 export async function verifyHttpRequest(req: Request, credentials: HttpAuthCredentials): Promise<Response | undefined> {
 	const url = new URL(req.url)
-	if (req.method !== 'POST' || url.pathname !== `/apps/${credentials.appId}/events`)
+	if (req.method !== 'POST' || ![`/apps/${credentials.appId}/events`, `/apps/${credentials.appId}/batch_events`].includes(url.pathname))
 		return new Response('Not Found', { status: 404 })
 
 	const params = url.searchParams
