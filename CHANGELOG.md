@@ -1,3 +1,10 @@
+## [2.4.1](https://github.com/stephenjason89/bun-pulse/compare/v2.4.0...v2.4.1) (2026-11-30)
+
+### 🐛 Bug Fixes
+
+* harden BunPulse protocol and release workflows ([2fd6d51](https://github.com/stephenjason89/bun-pulse/commit/2fd6d515526425236813c0cfa9413b6d5d302738))
+* **webhooks:** honor successful delivery acknowledgements ([c133067](https://github.com/stephenjason89/bun-pulse/commit/c13306785ef3471f7e0f5f33855a248de24d2d08))
+
 ## [2.4.0](https://github.com/stephenjason89/bun-pulse/compare/v2.3.0...v2.4.0) (2026-10-04)
 
 ### 🚀 Features

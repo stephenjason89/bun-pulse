@@ -1,7 +1,7 @@
 {
 	"name": "bun-pulse",
 	"type": "module",
-	"version": "2.4.0",
+	"version": "2.4.1",
 	"description": "BunPulse is a Bun WebSocket server for Pusher-compatible channels and HTTP event publishing.",
 	"author": "Stephen Jason Wang",
 	"license": "AGPL-3.0",
