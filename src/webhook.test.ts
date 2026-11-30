@@ -96,7 +96,7 @@ describe('webhook delivery', () => {
 		expect(fetcher).toHaveBeenCalledTimes(1)
 	})
 
-	it('rejects a late injected response while preserving the signed retry payload', async () => {
+	it('honors a successful response after the deadline and preserves the signed retry payload', async () => {
 		let currentTime = 0
 		const fetcher = mock(async () => {
 			if (currentTime === 0) {
@@ -115,7 +115,7 @@ describe('webhook delivery', () => {
 			retryWindowMs: 100,
 		})
 
-		expect(delivered).toBe(false)
+		expect(delivered).toBe(true)
 		expect(fetcher).toHaveBeenCalledTimes(2)
 		const requests = fetcher.mock.calls as unknown as [string, RequestInit][]
 		expect(requests[1][1].body).toBe(requests[0][1].body)

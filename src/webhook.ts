@@ -69,9 +69,6 @@ export async function deliverWebhook(url: string, event: WebhookEvent, appKey: s
 			})
 			status = response.status
 
-			if (now() >= deadline)
-				break
-
 			if (response.ok) {
 				logDelivery('delivered', event, attempt, now() - attemptStartedAt, status)
 				return true
