@@ -105,6 +105,14 @@ async function subscribe(client: BunPulseClient, name: string): Promise<BunPulse
 	await nextEvent(channel, 'pusher:subscription_succeeded')
 	return channel
 }
+async function waitFor(condition: () => boolean): Promise<void> {
+	const deadline = Date.now() + 2000
+	while (!condition()) {
+		if (Date.now() >= deadline)
+			throw new Error('Timed out waiting for condition')
+		await Bun.sleep(1)
+	}
+}
 async function withServer(run: (sdk: PusherServer, connect: (user: string, options?: Partial<ClientOptions>) => Promise<BunPulseClient>, port: number, restart: () => void) => Promise<void>) {
 	const previous = { key: process.env.PUSHER_APP_KEY, secret: process.env.PUSHER_APP_SECRET }
 	process.env.PUSHER_APP_KEY = 'sdk-local-key'
@@ -253,6 +261,54 @@ it('invalid server auth remains a channel error and preserves the connected sock
 	})
 })
 
+for (const kind of ['private', 'presence']) {
+	it(`native ${kind} replacement waits for its own authorization and acknowledgement`, async () => {
+		await withServer(async (sdk, connect) => {
+			const auth: AuthorizationCallback[] = []
+			const name = `${kind}-native-replacement`
+			const client = await connect('old', { channelAuthorization: { customHandler: ({ socketId, channelName }, callback) => {
+				auth.push(callback)
+				if (auth.length === 1)
+					callback(null, sdk.authorizeChannel(socketId, channelName, kind === 'presence' ? { user_id: 'old' } : undefined))
+			} } })
+			const socketId = client.connection.socket_id
+			const send = client.send.bind(client)
+			let replacement: BunPulseChannel | undefined
+			let successes = 0
+			client.send = (message) => {
+				const sent = send(message)
+				if (message.event === 'pusher:subscribe' && message.data.channel === name && !replacement) {
+					client.unsubscribe(name)
+					replacement = client.subscribe(name)
+					replacement.bind('pusher:subscription_succeeded', () => successes++)
+				}
+				return sent
+			}
+			client.subscribe(name)
+			await waitFor(() => auth.length === 2)
+			// This later acknowledgement places the stale reply and drain pong behind us.
+			await subscribe(client, 'native-replacement-control')
+			expect(successes).toBe(0)
+			expect(replacement!.subscribed).toBe(false)
+			expect(replacement!.subscriptionPending).toBe(true)
+			expect(replacement!.trigger('client-update', {})).toBe(false)
+			expect(replacement!.members.count).toBe(0)
+			expect(replacement!.members.me).toBeNull()
+			const acknowledged = nextEvent(replacement!, 'pusher:subscription_succeeded')
+			auth[1](null, sdk.authorizeChannel(socketId!, name, kind === 'presence' ? { user_id: 'new', user_info: { current: true } } : undefined))
+			await acknowledged
+			expect(successes).toBe(1)
+			expect(replacement!.subscriptionPending).toBe(false)
+			if (kind === 'presence')
+				expect(replacement!.members.me).toEqual({ id: 'new', info: { current: true } })
+			const received = nextEvent(replacement!, 'update')
+			await sdk.trigger(name, 'update', { fresh: true })
+			expect(await received).toEqual({ fresh: true })
+			expect(client.connection.socket_id).toBe(socketId)
+		})
+	})
+}
+
 // Deterministic transport faults use the same browser WebSocket callbacks as native sockets.
 class FakeWebSocket {
 	static instances: FakeWebSocket[] = []
@@ -312,6 +368,308 @@ it('cancelled authorization cannot subscribe after unsubscribe or reconnect', as
 	}, { channelAuthorization: { customHandler: (_params, callback) => { pending.push(callback) } } })
 })
 
+for (const kind of ['public', 'private', 'presence']) {
+	for (const acknowledged of [false, true]) {
+		it(`${kind} replacement drains stale replies and events from a ${acknowledged ? 'subscribed' : 'pending'} subscription`, async () => {
+			const auth: AuthorizationCallback[] = []
+			await withFake(async (client, socket) => {
+				socket.establish()
+				const name = `${kind}-replacement`
+				const frames = () => socket.sent.filter(message => message.event === 'pusher:subscribe')
+				const first = client.subscribe(name)
+				if (kind !== 'public')
+					auth[0](null, { auth: 'old-auth', channel_data: JSON.stringify({ user_id: 'old' }) })
+				await waitFor(() => frames().length === 1)
+				if (acknowledged)
+					socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { old: {} } } }, name)
+				const obsolete: unknown[] = []
+				first.bind_global((...args) => obsolete.push(args))
+				// A heartbeat pong already in flight must not release the unsubscribe barrier.
+				client.send({ event: 'pusher:ping', data: {} })
+				client.unsubscribe(name)
+				const replacement = client.subscribe(name)
+				const received: unknown[] = []
+				const global: unknown[] = []
+				const errors: unknown[] = []
+				replacement.bind_global((...args) => received.push(args))
+				client.bind_global((...args) => global.push(args))
+				client.connection.bind('error', error => errors.push(error))
+				const stale = () => {
+					socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { old: {} } } }, name)
+					socket.message('pusher_internal:member_added', { user_id: 'ghost', user_info: {} }, name)
+					socket.message('pusher_internal:member_removed', { user_id: 'old' }, name)
+					socket.message('update', { stale: true }, name)
+					socket.message('client-update', { stale: true }, name, 'old')
+					socket.message('pusher:error', { message: 'Old subscription error' }, name)
+				}
+				stale()
+				expect(replacement.subscribed).toBe(false)
+				expect(replacement.subscriptionPending).toBe(true)
+				expect(replacement.trigger('client-update', {})).toBe(false)
+				expect(replacement.members.count).toBe(0)
+				expect(received).toEqual([])
+				expect(global).toEqual([])
+				expect(errors).toEqual([])
+				if (kind !== 'public' && !acknowledged)
+					auth[1](null, { auth: 'new-auth', channel_data: JSON.stringify({ user_id: 'new' }) })
+				await Bun.sleep(0)
+				socket.message('pusher:pong')
+				await Bun.sleep(0)
+				expect(frames()).toHaveLength(1)
+				stale()
+				expect(received).toEqual([])
+				socket.message('pusher:pong')
+				if (kind !== 'public' && acknowledged) {
+					await Bun.sleep(0)
+					expect(frames()).toHaveLength(1)
+					socket.message('pusher:error', { message: 'No request sent yet' }, name)
+					expect(received).toEqual([])
+					auth[1](null, { auth: 'new-auth', channel_data: JSON.stringify({ user_id: 'new' }) })
+				}
+				await waitFor(() => frames().length === 2)
+				expect(replacement.subscribed).toBe(false)
+				expect(replacement.subscriptionPending).toBe(true)
+				socket.message('update', { beforeAck: true }, name)
+				expect(global).toEqual([])
+				socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { new: { current: true } } } }, name)
+				expect(replacement.subscribed).toBe(true)
+				expect(replacement.subscriptionPending).toBe(false)
+				expect(received).toHaveLength(1)
+				if (kind === 'presence') {
+					expect(replacement.members.me).toEqual({ id: 'new', info: { current: true } })
+					expect(replacement.members.count).toBe(1)
+				}
+				socket.message('update', { fresh: true }, name)
+				expect(received.at(-1)).toEqual(['update', { fresh: true }])
+				expect(global).toEqual([['update', { fresh: true }]])
+				expect(obsolete).toEqual([])
+				expect(client.connection.socket_id).toBe('1.2')
+			}, { channelAuthorization: { customHandler: (_params, callback) => { auth.push(callback) } } })
+		})
+	}
+}
+
+for (const kind of ['private', 'presence']) {
+	it(`${kind} replacement authorization denial stays retryable after stale wire errors`, async () => {
+		const auth: AuthorizationCallback[] = []
+		await withFake(async (client, socket) => {
+			socket.establish()
+			const name = `${kind}-denied-replacement`
+			client.subscribe(name)
+			auth[0](null, { auth: 'old-auth', channel_data: JSON.stringify({ user_id: 'old' }) })
+			await waitFor(() => socket.sent.some(message => message.event === 'pusher:subscribe'))
+			client.unsubscribe(name)
+			const replacement = client.subscribe(name)
+			const errors: unknown[] = []
+			replacement.bind('pusher:subscription_error', data => errors.push(data))
+			const denied = nextEvent(replacement, 'pusher:subscription_error')
+			auth[1](new Error('Denied'))
+			await denied
+			socket.message('pusher:error', { message: 'Old wire denial' }, name)
+			socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { old: {} } } }, name)
+			expect(errors).toHaveLength(1)
+			expect(replacement.subscribed).toBe(false)
+			expect(replacement.subscriptionPending).toBe(false)
+			expect(replacement.members.count).toBe(0)
+			socket.message('pusher:pong')
+			expect(client.subscribe(name)).toBe(replacement)
+			auth[2](null, { auth: 'retry-auth', channel_data: JSON.stringify({ user_id: 'retry' }) })
+			await waitFor(() => socket.sent.filter(message => message.event === 'pusher:subscribe').length === 2)
+			socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { retry: {} } } }, name)
+			expect(replacement.subscribed).toBe(true)
+			expect(replacement.subscriptionPending).toBe(false)
+		}, { channelAuthorization: { customHandler: (_params, callback) => { auth.push(callback) } } })
+	})
+}
+
+it('multiple same-socket replacements cancel obsolete auth and drain each completed subscription', async () => {
+	const auth: AuthorizationCallback[] = []
+	await withFake(async (client, socket) => {
+		socket.establish()
+		const name = 'presence-many-replacements'
+		const frames = () => socket.sent.filter(message => message.event === 'pusher:subscribe')
+		client.subscribe(name)
+		auth[0](null, { auth: 'first', channel_data: JSON.stringify({ user_id: 'first' }) })
+		await waitFor(() => frames().length === 1)
+		client.unsubscribe(name)
+		const middle = client.subscribe(name)
+		auth[1](null, { auth: 'middle', channel_data: JSON.stringify({ user_id: 'middle' }) })
+		await Bun.sleep(0)
+		client.unsubscribe(name)
+		client.subscribe(name)
+		client.unsubscribe(name)
+		const latest = client.subscribe(name)
+		auth[2](new Error('Obsolete denial'))
+		auth[3](null, { auth: 'latest', channel_data: JSON.stringify({ user_id: 'latest' }) })
+		await Bun.sleep(0)
+		socket.message('pusher:error', { message: 'First request denied' }, name)
+		expect(frames()).toHaveLength(1)
+		socket.message('pusher:pong')
+		await waitFor(() => frames().length === 2)
+		expect(frames()[1].data.auth).toBe('latest')
+		expect(middle.subscriptionPending).toBe(false)
+		expect(middle.subscribed).toBe(false)
+		socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { latest: {} } } }, name)
+		let final!: BunPulseChannel
+		latest.bind('pusher:member_added', () => {
+			client.unsubscribe(name)
+			final = client.subscribe(name)
+			auth[4](null, { auth: 'final', channel_data: JSON.stringify({ user_id: 'final' }) })
+		})
+		socket.message('pusher_internal:member_added', { user_id: 'peer', user_info: {} }, name)
+		socket.message('pusher_internal:member_removed', { user_id: 'latest' }, name)
+		socket.message('pusher:error', { message: 'Obsolete event error' }, name)
+		await Bun.sleep(0)
+		expect(frames()).toHaveLength(2)
+		expect(final.subscribed).toBe(false)
+		expect(final.members.count).toBe(0)
+		socket.message('pusher:pong')
+		await waitFor(() => frames().length === 3)
+		socket.message('pusher_internal:subscription_succeeded', { presence: { hash: { final: {} } } }, name)
+		expect(final.members.me).toEqual({ id: 'final', info: {} })
+		expect(final.subscriptionPending).toBe(false)
+		expect(FakeWebSocket.instances).toHaveLength(1)
+	}, { channelAuthorization: { customHandler: (_params, callback) => { auth.push(callback) } } })
+})
+
+it('connection loss clears obsolete wire barriers and authorization without losing replacement callbacks', async () => {
+	const auth: AuthorizationCallback[] = []
+	await withFake(async (client, socket) => {
+		socket.establish()
+		const name = 'private-replacement-reconnect'
+		client.subscribe(name)
+		auth[0](null, { auth: 'old' })
+		await waitFor(() => socket.sent.some(message => message.event === 'pusher:subscribe'))
+		client.unsubscribe(name)
+		const replacement = client.subscribe(name)
+		const received: unknown[] = []
+		replacement.bind('pusher:subscription_succeeded', data => received.push(data))
+		auth[1](null, { auth: 'cancelled' })
+		await Bun.sleep(0)
+		socket.fail()
+		expect(replacement.subscriptionPending).toBe(false)
+		await waitFor(() => FakeWebSocket.instances.length === 2)
+		const next = FakeWebSocket.instances[1]
+		next.establish('2.3')
+		socket.message('pusher:pong')
+		socket.message('pusher_internal:subscription_succeeded', { stale: true }, name)
+		expect(next.sent).toEqual([])
+		auth[2](null, { auth: 'fresh' })
+		await waitFor(() => next.sent.length === 1)
+		expect(next.sent[0]).toEqual({ event: 'pusher:subscribe', data: { auth: 'fresh', channel: name } })
+		next.message('pusher_internal:subscription_succeeded', { fresh: true }, name)
+		expect(received).toEqual([{ fresh: true }])
+		expect(replacement.subscriptionPending).toBe(false)
+	}, { channelAuthorization: { customHandler: (_params, callback) => { auth.push(callback) } } })
+})
+
+it('a missing unsubscribe pong reconnects and leaves no replacement stuck pending', async () => {
+	await withFake(async (client, socket) => {
+		socket.establish()
+		const name = 'public-replacement-timeout'
+		client.subscribe(name)
+		client.unsubscribe(name)
+		const replacement = client.subscribe(name)
+		expect(replacement.subscriptionPending).toBe(true)
+		await waitFor(() => socket.readyState === 3)
+		expect(replacement.subscriptionPending).toBe(false)
+		await waitFor(() => FakeWebSocket.instances.length === 2)
+		const next = FakeWebSocket.instances[1]
+		next.establish('2.3')
+		expect(next.sent).toEqual([{ event: 'pusher:subscribe', data: { channel: name } }])
+		next.message('pusher_internal:subscription_succeeded', {}, name)
+		expect(replacement.subscribed).toBe(true)
+		expect(replacement.subscriptionPending).toBe(false)
+	}, { pongTimeout: 10 })
+})
+
+it('subscription error callbacks can replace and retry without stale error routing or pending state', async () => {
+	const auth: AuthorizationCallback[] = []
+	await withFake(async (client, socket) => {
+		socket.establish()
+		const name = 'private-replacement-error-callback'
+		const first = client.subscribe(name)
+		auth[0](null, { auth: 'first' })
+		await waitFor(() => socket.sent.some(message => message.event === 'pusher:subscribe'))
+		const obsolete: unknown[] = []
+		first.bind('pusher:subscription_error', data => obsolete.push(data))
+		let replacement!: BunPulseChannel
+		client.connection.bind('error', () => {
+			client.unsubscribe(name)
+			replacement = client.subscribe(name)
+		})
+		socket.message('pusher:error', { message: 'First denial' }, name)
+		expect(obsolete).toEqual([])
+		expect(replacement.subscriptionPending).toBe(true)
+		expect(first.subscriptionPending).toBe(false)
+		const denied = nextEvent(replacement, 'pusher:subscription_error')
+		replacement.bind('pusher:subscription_error', () => {
+			client.subscribe(name)
+		})
+		auth[1](new Error('Replacement auth denial'))
+		await denied
+		expect(auth).toHaveLength(3)
+		auth[2](null, { auth: 'retry' })
+		socket.message('pusher:pong')
+		await waitFor(() => socket.sent.filter(message => message.event === 'pusher:subscribe').length === 2)
+		socket.message('pusher_internal:subscription_succeeded', {}, name)
+		expect(replacement.subscribed).toBe(true)
+		expect(replacement.subscriptionPending).toBe(false)
+	}, { channelAuthorization: { customHandler: (_params, callback) => { auth.push(callback) } } })
+})
+
+it('a wire denial callback can replace a subscription without consuming later stale replies', async () => {
+	await withFake(async (client, socket) => {
+		socket.establish()
+		const name = 'public-wire-denial-replacement'
+		const first = client.subscribe(name)
+		let replacement!: BunPulseChannel
+		const received: unknown[] = []
+		first.bind('pusher:subscription_error', () => {
+			client.unsubscribe(name)
+			replacement = client.subscribe(name)
+			replacement.bind_global((...args) => received.push(args))
+		})
+		socket.message('pusher:error', { message: 'First denial' }, name)
+		socket.message('pusher:error', { message: 'Stale event error' }, name)
+		socket.message('pusher_internal:subscription_succeeded', { stale: true }, name)
+		expect(received).toEqual([])
+		expect(replacement.subscribed).toBe(false)
+		expect(replacement.subscriptionPending).toBe(true)
+		socket.message('pusher:pong')
+		await waitFor(() => socket.sent.filter(message => message.event === 'pusher:subscribe').length === 2)
+		socket.message('pusher_internal:subscription_succeeded', { fresh: true }, name)
+		expect(received).toEqual([['pusher:subscription_succeeded', { fresh: true }]])
+		expect(replacement.subscriptionPending).toBe(false)
+	})
+})
+
+it('reentrant authorizers cannot leave removed channels pending during the handshake subscription pass', async () => {
+	const auth: { name: string, callback: AuthorizationCallback }[] = []
+	let client!: BunPulseClient
+	await withFake(async (sdk, socket) => {
+		client = sdk
+		client.subscribe('private-first-authorizer')
+		const removed = client.subscribe('private-second-authorizer')
+		socket.establish()
+		expect(auth.map(request => request.name)).toEqual(['private-first-authorizer', 'private-second-authorizer'])
+		expect(removed.subscriptionPending).toBe(false)
+		auth[0].callback(null, { auth: 'cancelled' })
+		auth[1].callback(null, { auth: 'replacement' })
+		await waitFor(() => socket.sent.some(message => message.event === 'pusher:subscribe'))
+		expect(socket.sent).toEqual([{ event: 'pusher:subscribe', data: { channel: removed.name, auth: 'replacement' } }])
+		socket.message('pusher_internal:subscription_succeeded', {}, removed.name)
+		expect(client.channel(removed.name)!.subscribed).toBe(true)
+	}, { channelAuthorization: { customHandler: ({ channelName }, callback) => {
+		auth.push({ name: channelName, callback })
+		if (channelName === 'private-first-authorizer') {
+			client.unsubscribe(channelName)
+			client.unsubscribe('private-second-authorizer')
+			client.subscribe('private-second-authorizer')
+		}
+	} } })
+})
+
 it('reconnect preserves channel callbacks and ignores messages and closes from replaced sockets', async () => {
 	await withFake(async (client, socket) => {
 		const states: string[] = []
@@ -349,11 +707,11 @@ it('client heartbeat sends ping, answers server ping and replaces unresponsive p
 		socket.establish()
 		socket.message('pusher:ping')
 		expect(socket.sent[0]).toEqual({ event: 'pusher:pong', data: {} })
-		await Bun.sleep(15)
+		await waitFor(() => socket.sent.some(message => message.event === 'pusher:ping'))
 		expect(socket.sent.some(message => message.event === 'pusher:ping')).toBe(true)
 		socket.message('pusher:pong')
 		expect(client.connection.state).toBe('connected')
-		await Bun.sleep(35)
+		await waitFor(() => FakeWebSocket.instances.length === 2)
 		expect(socket.readyState).toBe(3)
 		expect(FakeWebSocket.instances.length).toBe(2)
 	}, { activityTimeout: 10, pongTimeout: 10 })

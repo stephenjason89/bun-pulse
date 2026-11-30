@@ -50,7 +50,7 @@ describe('webhook delivery', () => {
 				now: () => currentTime,
 				sleep,
 				retryDelayMs: 100,
-				retryWindowMs: 300,
+				retryWindowMs: 301,
 			},
 		)
 
@@ -58,6 +58,99 @@ describe('webhook delivery', () => {
 		expect(fetcher).toHaveBeenCalledTimes(3)
 		expect(sleep).toHaveBeenNthCalledWith(1, 100)
 		expect(sleep).toHaveBeenNthCalledWith(2, 200)
+	})
+
+	it('does not wait or retry when the delay reaches the deadline', async () => {
+		let currentTime = 0
+		const fetcher = mock(async () => new Response(null, { status: 503 }))
+		const sleep = mock(async (delay: number) => {
+			currentTime += delay
+		})
+
+		const delivered = await deliverWebhook('https://example.com/webhooks', { name: 'channel_vacated', channel: 'private-orders' }, 'key', 'secret', {
+			fetcher: fetcher as typeof fetch,
+			now: () => currentTime,
+			sleep,
+			retryDelayMs: 100,
+			retryWindowMs: 100,
+		})
+
+		expect(delivered).toBe(false)
+		expect(fetcher).toHaveBeenCalledTimes(1)
+		expect(sleep).not.toHaveBeenCalled()
+	})
+
+	it('does not retry when a wait overruns the deadline', async () => {
+		let currentTime = 0
+		const fetcher = mock(async () => new Response(null, { status: 503 }))
+
+		const delivered = await deliverWebhook('https://example.com/webhooks', { name: 'channel_vacated', channel: 'private-orders' }, 'key', 'secret', {
+			fetcher: fetcher as typeof fetch,
+			now: () => currentTime,
+			sleep: async () => { currentTime = 101 },
+			retryDelayMs: 90,
+			retryWindowMs: 100,
+		})
+
+		expect(delivered).toBe(false)
+		expect(fetcher).toHaveBeenCalledTimes(1)
+	})
+
+	it('rejects a late injected response while preserving the signed retry payload', async () => {
+		let currentTime = 0
+		const fetcher = mock(async () => {
+			if (currentTime === 0) {
+				currentTime = 9
+				return new Response(null, { status: 503 })
+			}
+			currentTime += 30
+			return new Response(null, { status: 200 })
+		})
+
+		const delivered = await deliverWebhook('https://example.com/webhooks', { name: 'channel_vacated', channel: 'private-orders' }, 'key', 'secret', {
+			fetcher: fetcher as typeof fetch,
+			now: () => currentTime,
+			sleep: async (delay) => { currentTime += delay },
+			retryDelayMs: 90,
+			retryWindowMs: 100,
+		})
+
+		expect(delivered).toBe(false)
+		expect(fetcher).toHaveBeenCalledTimes(2)
+		const requests = fetcher.mock.calls as unknown as [string, RequestInit][]
+		expect(requests[1][1].body).toBe(requests[0][1].body)
+		expect(requests[1][1].headers).toEqual(requests[0][1].headers)
+		expect(JSON.parse(String(requests[1][1].body)).time_ms).toBe(0)
+	})
+
+	it('aborts the final default-fetch attempt at the remaining deadline', async () => {
+		let attempts = 0
+		const server = Bun.serve({
+			port: 0,
+			hostname: '127.0.0.1',
+			fetch: () => {
+				attempts += 1
+				if (attempts === 1)
+					return new Response(null, { status: 503 })
+				return new Promise<Response>(() => {})
+			},
+		})
+
+		try {
+			const startedAt = performance.now()
+			const delivered = await deliverWebhook(server.url.href, { name: 'channel_vacated', channel: 'private-orders' }, 'key', 'secret', {
+				retryDelayMs: 150,
+				retryWindowMs: 300,
+				requestTimeoutMs: 1000,
+			})
+
+			expect(delivered).toBe(false)
+			expect(attempts).toBe(2)
+			expect(performance.now() - startedAt).toBeLessThan(700)
+		}
+		finally {
+			server.stop(true)
+		}
 	})
 
 	it('cancels a scheduled disconnect webhook before delivery begins', async () => {

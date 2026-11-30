@@ -32,9 +32,9 @@ it('validates every channel before broadcasting any part of the request', async 
 	}
 })
 
-it('preserves unsigned legacy routes, singular channels, and object data', async () => {
+it.each(['/legacy-publish', '/legacy/batch_events'])('preserves legacy single-event publishing at %s', async (path) => {
 	const server = { publish: mock((_channel: string, _message: string) => {}) }
-	const response = await handleEventPublishing(new Request('http://localhost/legacy-publish', {
+	const response = await handleEventPublishing(new Request(`http://localhost${path}`, {
 		method: 'POST',
 		body: JSON.stringify({ name: 'update', channel: 'legacy-channel', data: { value: 42 } }),
 	}), server as any)
